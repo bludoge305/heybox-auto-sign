@@ -52,6 +52,7 @@ class HttpClient {
           method,
           headers,
           body,
+          agent: options.agent,
           timeout: { request: timeoutMs },
           throwHttpErrors: false,
           retry: 0,

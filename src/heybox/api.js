@@ -1,3 +1,5 @@
+const dns = require("dns");
+const https = require("https");
 const { HttpClient, tools } = require("../core");
 const {
   API_BASE,
@@ -46,6 +48,50 @@ function validateSignaturePayload(payload, timeSec, report = false) {
   return result;
 }
 
+// hkey.qcciii.com 的 DNS 记录已于 2026-12 被删除（ENOTFOUND），但服务仍在 Cloudflare 上。
+// 这里按已知真实 IP 直连，TLS 仍按原域名做 SNI、HTTP 仍带原 Host，可用 heybox_hkey_ips 覆盖。
+const HKEY_HOST = (() => {
+  try {
+    return new URL(HKEY_API).hostname;
+  } catch {
+    return "";
+  }
+})();
+const HKEY_FALLBACK_IPS = (process.env.heybox_hkey_ips || "104.21.15.214,172.67.164.126")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+
+const hkeyAgents = new Map();
+function hkeyAgent(ip) {
+  if (!hkeyAgents.has(ip)) {
+    hkeyAgents.set(ip, new https.Agent({
+      keepAlive: false,
+      lookup(hostname, options, callback) {
+        if (hostname === HKEY_HOST) {
+          if (options && options.all) return callback(null, [{ address: ip, family: 4 }]);
+          return callback(null, ip, 4);
+        }
+        return dns.lookup(hostname, options, callback);
+      },
+    }));
+  }
+  return hkeyAgents.get(ip);
+}
+
+async function requestWithHkeyFallback(client, options) {
+  let lastError = null;
+  for (const ip of HKEY_FALLBACK_IPS) {
+    try {
+      return await client.request({ ...options, agent: { https: hkeyAgent(ip) } });
+    } catch (error) {
+      lastError = error;
+      if (error.statusCode) throw error; // 业务错误（如 400）换 IP 也没用
+    }
+  }
+  throw lastError || new Error("hkey 服务无可用的直连 IP");
+}
+
 class HeyboxAppClient extends HttpClient {
   constructor(account, options = {}) {
     super({ timeoutMs: options.timeoutMs || 15000, retries: options.retries ?? 0 });
@@ -84,7 +130,8 @@ class HeyboxAppClient extends HttpClient {
       mode: "request",
       ...this.signingInput(path, timeSec),
     });
-    const response = await this.get({
+    const response = await requestWithHkeyFallback(this, {
+      method: "GET",
       url: `${HKEY_API}?${query}`,
       headers: { "User-Agent": APP_UA, Accept: "application/json" },
     });
@@ -147,7 +194,8 @@ class HeyboxAppClient extends HttpClient {
     const timeSec = String(Math.floor(Date.now() / 1000));
     if (typeof textPayload !== "string") throw new Error("report数据必须为JSON字符串");
     if (extraQuery.time_ !== undefined) throw new Error("业务参数不能覆盖report时间time_");
-    const hkeyResponse = await this.post({
+    const hkeyResponse = await requestWithHkeyFallback(this, {
+      method: "POST",
       url: HKEY_API,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
