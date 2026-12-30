@@ -1,10 +1,10 @@
-const dns = require("dns");
-const https = require("https");
 const { HttpClient, tools } = require("../core");
 const {
   API_BASE,
   APP_REFERER,
   APP_UA,
+  APP_VERSION,
+  APP_BUILD,
   DATA_BASE,
   HKEY_API,
   WEB_PROFILE,
@@ -17,6 +17,8 @@ const {
   makeNonce,
   makeWebSignature,
 } = require("./signature");
+const { heyboxSign } = require("./native-signature");
+const { encryptPayload } = require("./native-report");
 
 const APP_SIGNED_KEYS = new Set([
   "heybox_id", "imei", "device_info", "nonce", "hkey", "_rnd", "_time",
@@ -46,50 +48,6 @@ function validateSignaturePayload(payload, timeSec, report = false) {
     }
   }
   return result;
-}
-
-// hkey.qcciii.com 的 DNS 记录已于 2026-12 被删除（ENOTFOUND），但服务仍在 Cloudflare 上。
-// 这里按已知真实 IP 直连，TLS 仍按原域名做 SNI、HTTP 仍带原 Host，可用 heybox_hkey_ips 覆盖。
-const HKEY_HOST = (() => {
-  try {
-    return new URL(HKEY_API).hostname;
-  } catch {
-    return "";
-  }
-})();
-const HKEY_FALLBACK_IPS = (process.env.heybox_hkey_ips || "104.21.15.214,172.67.164.126")
-  .split(",")
-  .map((item) => item.trim())
-  .filter(Boolean);
-
-const hkeyAgents = new Map();
-function hkeyAgent(ip) {
-  if (!hkeyAgents.has(ip)) {
-    hkeyAgents.set(ip, new https.Agent({
-      keepAlive: false,
-      lookup(hostname, options, callback) {
-        if (hostname === HKEY_HOST) {
-          if (options && options.all) return callback(null, [{ address: ip, family: 4 }]);
-          return callback(null, ip, 4);
-        }
-        return dns.lookup(hostname, options, callback);
-      },
-    }));
-  }
-  return hkeyAgents.get(ip);
-}
-
-async function requestWithHkeyFallback(client, options) {
-  let lastError = null;
-  for (const ip of HKEY_FALLBACK_IPS) {
-    try {
-      return await client.request({ ...options, agent: { https: hkeyAgent(ip) } });
-    } catch (error) {
-      lastError = error;
-      if (error.statusCode) throw error; // 业务错误（如 400）换 IP 也没用
-    }
-  }
-  throw lastError || new Error("hkey 服务无可用的直连 IP");
 }
 
 class HeyboxAppClient extends HttpClient {
@@ -126,16 +84,37 @@ class HeyboxAppClient extends HttpClient {
   }
 
   async requestHkey(path, timeSec = Math.floor(Date.now() / 1000)) {
-    const query = buildQueryString({
-      mode: "request",
-      ...this.signingInput(path, timeSec),
-    });
-    const response = await requestWithHkeyFallback(this, {
-      method: "GET",
-      url: `${HKEY_API}?${query}`,
-      headers: { "User-Agent": APP_UA, Accept: "application/json" },
-    });
-    return validateSignaturePayload(response.result, timeSec);
+    // 本地生成 App 签名（hkey / _rnd / nonce），不再依赖第三方 hkey 服务
+    // hkey 不包含 nonce；同一路径同一秒内重复请求会被服务端当成重放，这里让时间戳单调递增
+    this._lastSignTime = this._lastSignTime || new Map();
+    let stamp = Math.max(timeSec, Math.floor(Date.now() / 1000));
+    const last = this._lastSignTime.get(path) || 0;
+    if (stamp <= last) {
+      await new Promise((resolve) => setTimeout(resolve, (last + 1 - stamp) * 1000));
+      stamp = Math.floor(Date.now() / 1000);
+    }
+    this._lastSignTime.set(path, stamp);
+    timeSec = stamp;
+    this.signingInput(path, timeSec);
+    const normalized = `/${String(path).split("/").filter(Boolean).join("/")}/`;
+    const profile = this.account.appProfile;
+    const debugInfo = `${this.account.imei}${this.account.heyboxId}`;
+    const sig = heyboxSign(
+      normalized,
+      String(timeSec),
+      debugInfo,
+      String(profile.os_version),
+      APP_VERSION,
+      "14",
+    );
+    return {
+      hkey: sig.hkey,
+      _rnd: sig._rnd,
+      nonce: sig.nonce,
+      time: String(timeSec),
+      version: APP_VERSION,
+      build: APP_BUILD,
+    };
   }
 
   buildSignedQuery(path, hkeyResult, extraQuery = {}) {
@@ -149,7 +128,7 @@ class HeyboxAppClient extends HttpClient {
       heybox_id: this.account.heyboxId,
       imei: this.account.imei,
       device_info: this.account.deviceInfo,
-      nonce: makeNonce(),
+      nonce: hkeyResult.nonce || makeNonce(),
       hkey: hkeyResult.hkey,
       _rnd: hkeyResult._rnd,
       ...this.account.appProfile,
@@ -194,18 +173,10 @@ class HeyboxAppClient extends HttpClient {
     const timeSec = String(Math.floor(Date.now() / 1000));
     if (typeof textPayload !== "string") throw new Error("report数据必须为JSON字符串");
     if (extraQuery.time_ !== undefined) throw new Error("业务参数不能覆盖report时间time_");
-    const hkeyResponse = await requestWithHkeyFallback(this, {
-      method: "POST",
-      url: HKEY_API,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mode: "report",
-        text: textPayload,
-        ...this.signingInput(path, timeSec),
-      }),
-    });
-    const rp = validateSignaturePayload(hkeyResponse.result, timeSec, true);
-    const query = buildQueryString(this.buildSignedQuery(path, rp, { ...extraQuery, time_: timeSec }));
+    const hk = await this.requestHkey(path);
+    const reportTime = String(hk.time);
+    const rp = encryptPayload(textPayload, reportTime);
+    const query = buildQueryString(this.buildSignedQuery(path, hk, { ...extraQuery, time_: reportTime }));
     const body = buildQueryString({ data: rp.data, key: rp.key, sid: rp.sid });
     const response = await this.post({
       url: `${options.baseUrl || DATA_BASE}${path}?${query}`,

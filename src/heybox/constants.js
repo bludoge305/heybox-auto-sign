@@ -6,6 +6,10 @@ const APP_UA =
   "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2272.118 Safari/537.36 ApiMaxJia/1.0";
 const APP_REFERER = "http://api.maxjia.com/";
 
+// App 版本号：本地签名算法与上报加密要用，App 更新后按需同步
+const APP_VERSION = "1.3.402";
+const APP_BUILD = "1155";
+
 const WEB_VERSION = "999.0.4";
 const WEB_UA =
   "Mozilla/5.0 (Linux; Android 16; 23113RKC6C Build/BP2A.250605.031.A3; wv) " +
@@ -34,6 +38,8 @@ module.exports = {
   HKEY_API,
   APP_UA,
   APP_REFERER,
+  APP_VERSION,
+  APP_BUILD,
   WEB_VERSION,
   WEB_UA,
   APP_PROFILE,

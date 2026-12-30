@@ -312,7 +312,15 @@ async function waitSignState(client, delays) {
 }
 
 async function executeSign(client) {
-  const signResp = await client.getJson(PATH_SIGN);
+  let signResp = await client.getJson(PATH_SIGN);
+  // 本地签名下服务端偶发返回 rnd mismatch，换时间戳重试
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (isOkPayload(signResp)) break;
+    const text = `${tools.toText(signResp?.status)} ${tools.toText(signResp?.msg)}`;
+    if (!/rnd|mismatch|failed/i.test(text)) break;
+    await tools.sleep(1500);
+    signResp = await client.getJson(PATH_SIGN);
+  }
   const signState = tools.toText(signResp?.result?.state);
   if (isOkPayload(signResp) && signState === "ignore") {
     return { ok: true, message: "今日已签到" };
