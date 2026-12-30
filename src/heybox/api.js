@@ -20,6 +20,20 @@ const {
 const { heyboxSign } = require("./native-signature");
 const { encryptPayload } = require("./native-report");
 
+// 服务端偶发对合法签名回「验证参数错误 / 非法请求」（同一秒内高频请求更明显），
+// 换一个时间戳重试通常就能通过。
+async function retrySoftReject(call, attempts = 3) {
+  let last = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    last = await call();
+    if (last && last.status === OK_STATE) return last;
+    const text = `${tools.toText(last && last.status)} ${tools.toText(last && last.msg)}`;
+    if (!/验证参数错误|非法请求/.test(text) || attempt === attempts - 1) return last;
+    await tools.sleep(800);
+  }
+  return last;
+}
+
 const APP_SIGNED_KEYS = new Set([
   "heybox_id", "imei", "device_info", "nonce", "hkey", "_rnd", "_time",
   "os_type", "x_os_type", "x_client_type", "os_version", "version", "build",
@@ -139,53 +153,58 @@ class HeyboxAppClient extends HttpClient {
   }
 
   async getJson(path, extraQuery = {}, options = {}) {
-    const timeSec = Math.floor(Date.now() / 1000);
-    const hk = await this.requestHkey(path, timeSec);
-    const query = buildQueryString(this.buildSignedQuery(path, hk, extraQuery));
-    const response = await this.get({
-      url: `${options.baseUrl || API_BASE}${path}?${query}`,
-      headers: this.appHeaders(options.headers),
-      timeoutMs: options.timeoutMs,
-      retries: options.retries,
+    return retrySoftReject(async () => {
+      const timeSec = Math.floor(Date.now() / 1000);
+      const hk = await this.requestHkey(path, timeSec);
+      const query = buildQueryString(this.buildSignedQuery(path, hk, extraQuery));
+      const response = await this.get({
+        url: `${options.baseUrl || API_BASE}${path}?${query}`,
+        headers: this.appHeaders(options.headers),
+        timeoutMs: options.timeoutMs,
+        retries: options.retries,
+      });
+      return response.result;
     });
-    return response.result;
   }
 
   async postJson(path, extraQuery = {}, bodyData = undefined, options = {}) {
-    const timeSec = Math.floor(Date.now() / 1000);
-    const hk = await this.requestHkey(path, timeSec);
-    const query = buildQueryString(this.buildSignedQuery(path, hk, extraQuery));
-    const body = bodyData === undefined ? undefined : buildQueryString(bodyData);
-    const response = await this.post({
-      url: `${options.baseUrl || API_BASE}${path}?${query}`,
-      headers: this.appHeaders({
-        ...(body !== undefined ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
-        ...(options.headers || {}),
-      }),
-      body,
-      timeoutMs: options.timeoutMs,
-      retries: options.retries ?? 0,
+    return retrySoftReject(async () => {
+      const timeSec = Math.floor(Date.now() / 1000);
+      const hk = await this.requestHkey(path, timeSec);
+      const query = buildQueryString(this.buildSignedQuery(path, hk, extraQuery));
+      const body = bodyData === undefined ? undefined : buildQueryString(bodyData);
+      const response = await this.post({
+        url: `${options.baseUrl || API_BASE}${path}?${query}`,
+        headers: this.appHeaders({
+          ...(body !== undefined ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+          ...(options.headers || {}),
+        }),
+        body,
+        timeoutMs: options.timeoutMs,
+        retries: options.retries ?? 0,
+      });
+      return response.result;
     });
-    return response.result;
   }
 
   async postEncryptedForm(path, textPayload, extraQuery = {}, options = {}) {
-    const timeSec = String(Math.floor(Date.now() / 1000));
     if (typeof textPayload !== "string") throw new Error("report数据必须为JSON字符串");
     if (extraQuery.time_ !== undefined) throw new Error("业务参数不能覆盖report时间time_");
-    const hk = await this.requestHkey(path);
-    const reportTime = String(hk.time);
-    const rp = encryptPayload(textPayload, reportTime);
-    const query = buildQueryString(this.buildSignedQuery(path, hk, { ...extraQuery, time_: reportTime }));
-    const body = buildQueryString({ data: rp.data, key: rp.key, sid: rp.sid });
-    const response = await this.post({
-      url: `${options.baseUrl || DATA_BASE}${path}?${query}`,
-      headers: this.appHeaders({ "Content-Type": "application/x-www-form-urlencoded", ...(options.headers || {}) }),
-      body,
-      timeoutMs: options.timeoutMs,
-      retries: options.retries ?? 0,
+    return retrySoftReject(async () => {
+      const hk = await this.requestHkey(path);
+      const reportTime = String(hk.time);
+      const rp = encryptPayload(textPayload, reportTime);
+      const query = buildQueryString(this.buildSignedQuery(path, hk, { ...extraQuery, time_: reportTime }));
+      const body = buildQueryString({ data: rp.data, key: rp.key, sid: rp.sid });
+      const response = await this.post({
+        url: `${options.baseUrl || DATA_BASE}${path}?${query}`,
+        headers: this.appHeaders({ "Content-Type": "application/x-www-form-urlencoded", ...(options.headers || {}) }),
+        body,
+        timeoutMs: options.timeoutMs,
+        retries: options.retries ?? 0,
+      });
+      return response.result;
     });
-    return response.result;
   }
 }
 
